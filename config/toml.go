@@ -241,6 +241,12 @@ experimental_close_on_slow_client = {{ .RPC.CloseOnSlowClient }}
 # See https://github.com/tendermint/tendermint/issues/3435
 timeout_broadcast_tx_commit = "{{ .RPC.TimeoutBroadcastTxCommit }}"
 
+# How long a /tx_search or /block_search may search the index before it gives
+# up with an error (it never returns a partial result). "0s" = no limit.
+# NOTE: a value larger than the HTTP write timeout raises it, which applies to
+# all connections and endpoints (see timeout_broadcast_tx_commit).
+timeout_search = "{{ .RPC.TimeoutSearch }}"
+
 # Maximum number of requests that can be sent in a batch
 # If the value is set to '0' (zero-value), then no maximum batch size will be
 # enforced for a JSON-RPC batch request.

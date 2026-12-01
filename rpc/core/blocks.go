@@ -221,8 +221,14 @@ func (env *Environment) BlockSearch(
 		return nil, err
 	}
 
-	results, err := env.BlockIndexer.Search(ctx.Context(), q)
+	searchCtx, cancel := env.searchContext(ctx.Context())
+	defer cancel()
+
+	results, err := env.BlockIndexer.Search(searchCtx, q)
 	if err != nil {
+		return nil, err
+	}
+	if err := env.searchAborted(searchCtx, "block"); err != nil {
 		return nil, err
 	}
 

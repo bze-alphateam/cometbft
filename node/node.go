@@ -711,6 +711,9 @@ func (n *Node) startRPC() ([]net.Listener, error) {
 	if config.WriteTimeout <= n.config.RPC.TimeoutBroadcastTxCommit {
 		config.WriteTimeout = n.config.RPC.TimeoutBroadcastTxCommit + 1*time.Second
 	}
+	if config.WriteTimeout <= n.config.RPC.TimeoutSearch {
+		config.WriteTimeout = n.config.RPC.TimeoutSearch + 1*time.Second
+	}
 
 	// we may expose the rpc over both a unix and tcp socket
 	listeners := make([]net.Listener, len(listenAddrs))
@@ -790,6 +793,9 @@ func (n *Node) startRPC() ([]net.Listener, error) {
 		// See https://github.com/tendermint/tendermint/issues/3435
 		if config.WriteTimeout <= n.config.RPC.TimeoutBroadcastTxCommit {
 			config.WriteTimeout = n.config.RPC.TimeoutBroadcastTxCommit + 1*time.Second
+		}
+		if config.WriteTimeout <= n.config.RPC.TimeoutSearch {
+			config.WriteTimeout = n.config.RPC.TimeoutSearch + 1*time.Second
 		}
 		listener, err := rpcserver.Listen(grpcListenAddr, config.MaxOpenConnections)
 		if err != nil {

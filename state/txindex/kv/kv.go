@@ -31,7 +31,10 @@ const (
 	eventSeqSeparator   = "$es$"
 )
 
-var _ txindex.TxIndexer = (*TxIndex)(nil)
+var (
+	_ txindex.TxIndexer   = (*TxIndex)(nil)
+	_ txindex.RefSearcher = (*TxIndex)(nil)
+)
 
 // TxIndex is the simplest possible indexer, backed by key-value storage (levelDB).
 type TxIndex struct {
@@ -217,9 +220,6 @@ func (txi *TxIndex) Search(ctx context.Context, q *query.Query) ([]*abci.TxResul
 	default:
 	}
 
-	var hashesInitialized bool
-	filteredHashes := make(map[string][]byte)
-
 	// get a list of conditions (like "tx.height > 5")
 	conditions := q.Syntax()
 
@@ -238,6 +238,119 @@ func (txi *TxIndex) Search(ctx context.Context, q *query.Query) ([]*abci.TxResul
 			return []*abci.TxResult{res}, nil
 		}
 	}
+
+	filteredHashes := txi.walk(ctx, conditions)
+
+	results := make([]*abci.TxResult, 0, len(filteredHashes))
+	resultMap := make(map[string]struct{})
+RESULTS_LOOP:
+	for _, m := range filteredHashes {
+		h := m.hash
+
+		res, err := txi.Get(h)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get Tx{%X}: %w", h, err)
+		}
+		hashString := string(h)
+		if _, ok := resultMap[hashString]; !ok {
+			resultMap[hashString] = struct{}{}
+			results = append(results, res)
+		}
+		// Potentially exit early.
+		select {
+		case <-ctx.Done():
+			break RESULTS_LOOP
+		default:
+		}
+	}
+
+	return results, nil
+}
+
+// SearchRefs implements txindex.RefSearcher. It runs the same key walk as
+// Search but returns one reference (hash, height, index) per matching
+// transaction instead of loading every TxResult, so the caller can sort and
+// paginate first and then load only the requested page.
+//
+// Height and index come from the matched index keys. A transaction matched at
+// more than one (height, index) pair (the same tx bytes indexed in two blocks)
+// is resolved with one Get, so it sorts by its stored record like Search does.
+//
+// Unlike Search, SearchRefs never returns a partial result: if ctx is done
+// before the walk finishes, it returns ctx.Err().
+func (txi *TxIndex) SearchRefs(ctx context.Context, q *query.Query) ([]txindex.TxRef, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	conditions := q.Syntax()
+
+	hash, ok, err := lookForHash(conditions)
+	if err != nil {
+		return nil, fmt.Errorf("error during searching for a hash in the query: %w", err)
+	} else if ok {
+		res, err := txi.Get(hash)
+		switch {
+		case err != nil:
+			return nil, fmt.Errorf("error while retrieving the result: %w", err)
+		case res == nil:
+			return []txindex.TxRef{}, nil
+		default:
+			return []txindex.TxRef{{Hash: hash, Height: res.Height, Index: res.Index}}, nil
+		}
+	}
+
+	filteredHashes := txi.walk(ctx, conditions)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	// filteredHashes holds one entry per (tx, matching event); keep one per tx.
+	refs := make([]txindex.TxRef, 0, len(filteredHashes))
+	byHash := make(map[string]int, len(filteredHashes))
+	var resolve map[int]struct{}
+	for _, m := range filteredHashes {
+		i, seen := byHash[string(m.hash)]
+		if !seen {
+			byHash[string(m.hash)] = len(refs)
+			refs = append(refs, txindex.TxRef{Hash: m.hash, Height: m.height, Index: m.index})
+			if m.height >= 0 {
+				continue
+			}
+			i = len(refs) - 1
+		} else if refs[i].Height == m.height && refs[i].Index == m.index {
+			continue
+		}
+		// Unparsable key or several positions for one hash: use the stored record.
+		if resolve == nil {
+			resolve = make(map[int]struct{})
+		}
+		resolve[i] = struct{}{}
+	}
+
+	for i := range resolve {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		res, err := txi.Get(refs[i].Hash)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get Tx{%X}: %w", refs[i].Hash, err)
+		}
+		if res == nil {
+			return nil, fmt.Errorf("failed to get Tx{%X}: not found", refs[i].Hash)
+		}
+		refs[i].Height, refs[i].Index = res.Height, res.Index
+	}
+
+	return refs, nil
+}
+
+// walk runs every non-hash condition of a query over the index keys and
+// returns the intersection, keyed by hash+eventSeq. It stops early, returning
+// what it has so far, when ctx is done; callers check ctx.Err().
+func (txi *TxIndex) walk(ctx context.Context, conditions []syntax.Condition) map[string]matchedTx {
+	var hashesInitialized bool
+	filteredHashes := make(map[string]matchedTx)
 
 	// conditions to skip because they're handled before "everything else"
 	skipIndexes := make([]int, 0)
@@ -305,29 +418,7 @@ func (txi *TxIndex) Search(ctx context.Context, q *query.Query) ([]*abci.TxResul
 		}
 	}
 
-	results := make([]*abci.TxResult, 0, len(filteredHashes))
-	resultMap := make(map[string]struct{})
-RESULTS_LOOP:
-	for _, h := range filteredHashes {
-
-		res, err := txi.Get(h)
-		if err != nil {
-			return nil, fmt.Errorf("failed to get Tx{%X}: %w", h, err)
-		}
-		hashString := string(h)
-		if _, ok := resultMap[hashString]; !ok {
-			resultMap[hashString] = struct{}{}
-			results = append(results, res)
-		}
-		// Potentially exit early.
-		select {
-		case <-ctx.Done():
-			break RESULTS_LOOP
-		default:
-		}
-	}
-
-	return results, nil
+	return filteredHashes
 }
 
 func lookForHash(conditions []syntax.Condition) (hash []byte, ok bool, err error) {
@@ -340,14 +431,25 @@ func lookForHash(conditions []syntax.Condition) (hash []byte, ok bool, err error
 	return
 }
 
-func (*TxIndex) setTmpHashes(tmpHeights map[string][]byte, key, value []byte) {
+// matchedTx is one (tx, event) match found while walking the index keys.
+type matchedTx struct {
+	hash   []byte
+	height int64 // parsed from the key; -1 if the key could not be parsed
+	index  uint32
+}
+
+func (*TxIndex) setTmpHashes(tmpHeights map[string]matchedTx, key, value []byte) {
 	eventSeq := extractEventSeqFromKey(key)
 
 	// Copy the value because the iterator will be reused.
 	valueCopy := make([]byte, len(value))
 	copy(valueCopy, value)
 
-	tmpHeights[string(valueCopy)+eventSeq] = valueCopy
+	height, index, ok := extractHeightAndIndexFromKey(key)
+	if !ok {
+		height, index = -1, 0
+	}
+	tmpHeights[string(valueCopy)+eventSeq] = matchedTx{hash: valueCopy, height: height, index: index}
 }
 
 // match returns all matching txs by hash that meet a given condition and start
@@ -359,17 +461,17 @@ func (txi *TxIndex) match(
 	ctx context.Context,
 	c syntax.Condition,
 	startKeyBz []byte,
-	filteredHashes map[string][]byte,
+	filteredHashes map[string]matchedTx,
 	firstRun bool,
 	heightInfo HeightInfo,
-) map[string][]byte {
+) map[string]matchedTx {
 	// A previous match was attempted but resulted in no matches, so we return
 	// no matches (assuming AND operand).
 	if !firstRun && len(filteredHashes) == 0 {
 		return filteredHashes
 	}
 
-	tmpHashes := make(map[string][]byte)
+	tmpHashes := make(map[string]matchedTx)
 
 	switch c.Op {
 	case syntax.TEq:
@@ -381,6 +483,12 @@ func (txi *TxIndex) match(
 
 	EQ_LOOP:
 		for ; it.Valid(); it.Next() {
+			// Check first: the continue statements below skip the end of the loop.
+			select {
+			case <-ctx.Done():
+				break EQ_LOOP
+			default:
+			}
 
 			// If we have a height range in a query, we need only transactions
 			// for this height
@@ -399,12 +507,6 @@ func (txi *TxIndex) match(
 				continue
 			}
 			txi.setTmpHashes(tmpHashes, key, it.Value())
-			// Potentially exit early.
-			select {
-			case <-ctx.Done():
-				break EQ_LOOP
-			default:
-			}
 		}
 		if err := it.Error(); err != nil {
 			panic(err)
@@ -421,6 +523,12 @@ func (txi *TxIndex) match(
 
 	EXISTS_LOOP:
 		for ; it.Valid(); it.Next() {
+			// Check first: the continue statements below skip the end of the loop.
+			select {
+			case <-ctx.Done():
+				break EXISTS_LOOP
+			default:
+			}
 			key := it.Key()
 			keyHeight, err := extractHeightFromKey(key)
 			if err != nil {
@@ -436,13 +544,6 @@ func (txi *TxIndex) match(
 				continue
 			}
 			txi.setTmpHashes(tmpHashes, key, it.Value())
-
-			// Potentially exit early.
-			select {
-			case <-ctx.Done():
-				break EXISTS_LOOP
-			default:
-			}
 		}
 		if err := it.Error(); err != nil {
 			panic(err)
@@ -460,6 +561,12 @@ func (txi *TxIndex) match(
 
 	CONTAINS_LOOP:
 		for ; it.Valid(); it.Next() {
+			// Check first: the continue statements below skip the end of the loop.
+			select {
+			case <-ctx.Done():
+				break CONTAINS_LOOP
+			default:
+			}
 			if !isTagKey(it.Key()) {
 				continue
 			}
@@ -480,13 +587,6 @@ func (txi *TxIndex) match(
 					continue
 				}
 				txi.setTmpHashes(tmpHashes, key, it.Value())
-			}
-
-			// Potentially exit early.
-			select {
-			case <-ctx.Done():
-				break CONTAINS_LOOP
-			default:
 			}
 		}
 		if err := it.Error(); err != nil {
@@ -511,8 +611,8 @@ func (txi *TxIndex) match(
 	// match (tmpHashes).
 REMOVE_LOOP:
 	for k, v := range filteredHashes {
-		tmpHash := tmpHashes[k]
-		if tmpHash == nil || !bytes.Equal(tmpHash, v) {
+		tmpHash, ok := tmpHashes[k]
+		if !ok || !bytes.Equal(tmpHash.hash, v.hash) {
 			delete(filteredHashes, k)
 
 			// Potentially exit early.
@@ -536,17 +636,17 @@ func (txi *TxIndex) matchRange(
 	ctx context.Context,
 	qr indexer.QueryRange,
 	startKey []byte,
-	filteredHashes map[string][]byte,
+	filteredHashes map[string]matchedTx,
 	firstRun bool,
 	heightInfo HeightInfo,
-) map[string][]byte {
+) map[string]matchedTx {
 	// A previous match was attempted but resulted in no matches, so we return
 	// no matches (assuming AND operand).
 	if !firstRun && len(filteredHashes) == 0 {
 		return filteredHashes
 	}
 
-	tmpHashes := make(map[string][]byte)
+	tmpHashes := make(map[string]matchedTx)
 
 	it, err := dbm.IteratePrefix(txi.store, startKey)
 	if err != nil {
@@ -557,6 +657,12 @@ func (txi *TxIndex) matchRange(
 
 LOOP:
 	for ; it.Valid(); it.Next() {
+		// Check first: the continue statements below skip the end of the loop.
+		select {
+		case <-ctx.Done():
+			break LOOP
+		default:
+		}
 		// TODO: We need to make a function for getting it.Key() as a byte slice with no copies.
 		// It currently copies the source data (which can change on a subsequent .Next() call) but that
 		// is not an issue for us.
@@ -611,13 +717,6 @@ LOOP:
 			// 		break
 			// 	}
 		}
-
-		// Potentially exit early.
-		select {
-		case <-ctx.Done():
-			break LOOP
-		default:
-		}
 	}
 	if err := it.Error(); err != nil {
 		panic(err)
@@ -638,8 +737,8 @@ LOOP:
 	// match (tmpHashes).
 REMOVE_LOOP:
 	for k, v := range filteredHashes {
-		tmpHash := tmpHashes[k]
-		if tmpHash == nil || !bytes.Equal(tmpHashes[k], v) {
+		tmpHash, ok := tmpHashes[k]
+		if !ok || !bytes.Equal(tmpHash.hash, v.hash) {
 			delete(filteredHashes, k)
 
 			// Potentially exit early.
@@ -693,6 +792,26 @@ func extractHeightFromKey(key []byte) (int64, error) {
 		return 0, err
 	}
 	return height, nil
+}
+
+// extractHeightAndIndexFromKey parses the height and index from the end of an
+// index key, "<tag>/<value>/<height>/<index>[$es$<seq>]". The value may contain
+// "/", so it parses from the end. Keys written before event sequences existed
+// have no "$es$" suffix.
+func extractHeightAndIndexFromKey(key []byte) (int64, uint32, bool) {
+	height, err := extractHeightFromKey(key)
+	if err != nil {
+		return 0, 0, false
+	}
+	last := key[bytes.LastIndexByte(key, tagKeySeparatorRune)+1:]
+	if i := bytes.Index(last, []byte(eventSeqSeparator)); i >= 0 {
+		last = last[:i]
+	}
+	index, err := strconv.ParseUint(string(last), 10, 32)
+	if err != nil {
+		return 0, 0, false
+	}
+	return height, uint32(index), true
 }
 
 func extractValueFromKey(key []byte) string {

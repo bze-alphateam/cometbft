@@ -59,3 +59,22 @@ func (b *Batch) Size() int {
 
 // ErrorEmptyHash indicates empty hash
 var ErrorEmptyHash = errors.New("transaction hash cannot be empty")
+
+// TxRef points at one transaction matched by a search, without its result.
+type TxRef struct {
+	Hash   []byte
+	Height int64
+	Index  uint32
+}
+
+// RefSearcher is an optional interface for a TxIndexer that can answer a
+// search with references only. The RPC layer then sorts and paginates the
+// references and loads only the requested page with Get, instead of loading
+// the TxResult of every match.
+//
+// SearchRefs returns one TxRef per matching transaction, in no particular
+// order. It must not return a partial result: if ctx is done before the
+// search completes, it returns an error.
+type RefSearcher interface {
+	SearchRefs(ctx context.Context, q *query.Query) ([]TxRef, error)
+}

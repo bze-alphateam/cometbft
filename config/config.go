@@ -400,6 +400,12 @@ type RPCConfig struct {
 	// See https://github.com/tendermint/tendermint/issues/3435
 	TimeoutBroadcastTxCommit time.Duration `mapstructure:"timeout_broadcast_tx_commit"`
 
+	// Maximum time a tx_search or block_search may spend searching the index
+	// (0 = no limit). A search that runs out of time returns an error, never
+	// a partial result. A value larger than the HTTP write timeout raises it,
+	// as for timeout_broadcast_tx_commit.
+	TimeoutSearch time.Duration `mapstructure:"timeout_search"`
+
 	// Maximum number of requests that can be sent in a batch
 	// https://www.jsonrpc.org/specification#batch
 	MaxRequestBatchSize int `mapstructure:"max_request_batch_size"`
@@ -499,6 +505,9 @@ func (cfg *RPCConfig) ValidateBasic() error {
 	}
 	if cfg.TimeoutBroadcastTxCommit < 0 {
 		return errors.New("timeout_broadcast_tx_commit can't be negative")
+	}
+	if cfg.TimeoutSearch < 0 {
+		return errors.New("timeout_search can't be negative")
 	}
 	if cfg.MaxRequestBatchSize < 0 {
 		return errors.New("max_request_batch_size can't be negative")
