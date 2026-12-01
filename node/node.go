@@ -327,6 +327,10 @@ func NewNodeWithContext(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
+	// The index never runs ahead of the block store: bound height seeks by it.
+	if s, ok := txIndexer.(interface{ SetMaxIndexedHeight(h int64) }); ok {
+		s.SetMaxIndexedHeight(blockStore.Height())
+	}
 
 	// If an address is provided, listen on the socket for a connection from an
 	// external signing process.

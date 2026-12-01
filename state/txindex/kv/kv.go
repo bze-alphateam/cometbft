@@ -9,6 +9,7 @@ import (
 	"math/big"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/cometbft/cometbft/libs/log"
 
@@ -41,6 +42,10 @@ type TxIndex struct {
 	store dbm.DB
 	// Number the events in the event list
 	eventSeq int64
+
+	// Highest height the index may hold: raised before each write and seeded
+	// from the block store at startup; bounds height seeks (seek.go).
+	maxIndexed atomic.Int64
 
 	log log.Logger
 }
@@ -89,6 +94,7 @@ func (txi *TxIndex) AddBatch(b *txindex.Batch) error {
 	defer storeBatch.Close()
 
 	for _, result := range b.Ops {
+		txi.SetMaxIndexedHeight(result.Height)
 		hash := types.Tx(result.Tx).Hash()
 
 		// index tx by events
@@ -130,6 +136,7 @@ func (txi *TxIndex) Index(result *abci.TxResult) error {
 	b := txi.store.NewBatch()
 	defer b.Close()
 
+	txi.SetMaxIndexedHeight(result.Height)
 	hash := types.Tx(result.Tx).Hash()
 
 	if !result.Result.IsOK() {
@@ -475,42 +482,26 @@ func (txi *TxIndex) match(
 
 	switch c.Op {
 	case syntax.TEq:
-		it, err := dbm.IteratePrefix(txi.store, startKeyBz)
-		if err != nil {
-			panic(err)
-		}
-		defer it.Close()
-
-	EQ_LOOP:
-		for ; it.Valid(); it.Next() {
-			// Check first: the continue statements below skip the end of the loop.
-			select {
-			case <-ctx.Done():
-				break EQ_LOOP
-			default:
-			}
-
+		// With a height range, seek to the height window instead of
+		// iterating every key of the value (seek.go).
+		txi.walkHeights(ctx, startKeyBz, heightInfo.heightRange, func(key, value []byte) {
 			// If we have a height range in a query, we need only transactions
 			// for this height
-			key := it.Key()
 			keyHeight, err := extractHeightFromKey(key)
 			if err != nil {
 				txi.log.Error("failure to parse height from key:", err)
-				continue
+				return
 			}
 			withinBounds, err := checkHeightConditions(heightInfo, keyHeight)
 			if err != nil {
 				txi.log.Error("failure checking for height bounds:", err)
-				continue
+				return
 			}
 			if !withinBounds {
-				continue
+				return
 			}
-			txi.setTmpHashes(tmpHashes, key, it.Value())
-		}
-		if err := it.Error(); err != nil {
-			panic(err)
-		}
+			txi.setTmpHashes(tmpHashes, key, value)
+		})
 
 	case syntax.TExists:
 		// XXX: can't use startKeyBz here because c.Operand is nil
@@ -648,27 +639,20 @@ func (txi *TxIndex) matchRange(
 
 	tmpHashes := make(map[string]matchedTx)
 
-	it, err := dbm.IteratePrefix(txi.store, startKey)
-	if err != nil {
-		panic(err)
-	}
-	defer it.Close()
 	bigIntValue := new(big.Int)
 
-LOOP:
-	for ; it.Valid(); it.Next() {
-		// Check first: the continue statements below skip the end of the loop.
-		select {
-		case <-ctx.Done():
-			break LOOP
-		default:
-		}
+	// A tx.height-only range walks "tx.height/<height>/...": seek to the
+	// height window (seek.go). Other ranges scan every value of the tag.
+	var seek indexer.QueryRange
+	if qr.Key == types.TxHeightKey {
+		seek = qr
+	}
+	txi.walkHeights(ctx, startKey, seek, func(key, idxValue []byte) {
 		// TODO: We need to make a function for getting it.Key() as a byte slice with no copies.
 		// It currently copies the source data (which can change on a subsequent .Next() call) but that
 		// is not an issue for us.
-		key := it.Key()
 		if !isTagKey(key) {
-			continue
+			return
 		}
 
 		if _, ok := qr.AnyBound().(*big.Float); ok {
@@ -676,9 +660,10 @@ LOOP:
 			v, ok := bigIntValue.SetString(value, 10)
 			var vF *big.Float
 			if !ok {
+				var err error
 				vF, _, err = big.ParseFloat(value, 10, 125, big.ToNearestEven)
 				if err != nil {
-					continue LOOP
+					return
 				}
 
 			}
@@ -686,15 +671,15 @@ LOOP:
 				keyHeight, err := extractHeightFromKey(key)
 				if err != nil {
 					txi.log.Error("failure to parse height from key:", err)
-					continue
+					return
 				}
 				withinBounds, err := checkHeightConditions(heightInfo, keyHeight)
 				if err != nil {
 					txi.log.Error("failure checking for height bounds:", err)
-					continue
+					return
 				}
 				if !withinBounds {
-					continue
+					return
 				}
 			}
 			var withinBounds bool
@@ -707,7 +692,7 @@ LOOP:
 			if err != nil {
 				txi.log.Error("failed to parse bounds:", err)
 			} else if withinBounds {
-				txi.setTmpHashes(tmpHashes, key, it.Value())
+				txi.setTmpHashes(tmpHashes, key, idxValue)
 			}
 
 			// XXX: passing time in a ABCI Events is not yet implemented
@@ -717,10 +702,7 @@ LOOP:
 			// 		break
 			// 	}
 		}
-	}
-	if err := it.Error(); err != nil {
-		panic(err)
-	}
+	})
 
 	if len(tmpHashes) == 0 || firstRun {
 		// Either:
